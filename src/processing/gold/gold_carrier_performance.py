@@ -5,169 +5,74 @@ import pandas as pd
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-SILVER_DIR = PROJECT_ROOT / "data" / "silver" / "tms"
-GOLD_DIR = PROJECT_ROOT / "data" / "gold" / "carrier"
+
+GOLD_FILE = (
+    PROJECT_ROOT
+    / "data"
+    / "gold"
+    / "carrier"
+    / "gold_carrier_performance.parquet"
+)
 
 
-def load_silver_data():
-    """Load required TMS Silver datasets."""
+def validate_carrier_performance():
+    """Validate the Gold carrier performance dataset."""
 
-    carriers = pd.read_parquet(
-        SILVER_DIR / "carriers.parquet"
-    )
+    print("=" * 70)
+    print("GOLD CARRIER PERFORMANCE DATA QUALITY REPORT")
+    print("=" * 70)
 
-    shipments = pd.read_parquet(
-        SILVER_DIR / "shipments.parquet"
-    )
-
-    delivery_events = pd.read_parquet(
-        SILVER_DIR / "delivery_events.parquet"
-    )
-
-    return {
-        "carriers": carriers,
-        "shipments": shipments,
-        "delivery_events": delivery_events,
-    }
-
-
-def calculate_delivery_metrics(delivery_events):
-    """Calculate actual delivery duration per shipment."""
-
-    events = delivery_events.copy()
-
-    events["event_type"] = (
-        events["event_type"]
-        .astype("string")
-        .str.strip()
-        .str.lower()
-    )
-
-    pickup_events = events[
-        events["event_type"] == "picked_up"
-    ][["shipment_id", "event_timestamp"]]
-
-    delivered_events = events[
-        events["event_type"] == "delivered"
-    ][["shipment_id", "event_timestamp"]]
-
-    pickup_times = (
-        pickup_events
-        .groupby("shipment_id")["event_timestamp"]
-        .min()
-        .rename("pickup_at")
-    )
-
-    delivery_times = (
-        delivered_events
-        .groupby("shipment_id")["event_timestamp"]
-        .min()
-        .rename("delivered_at")
-    )
-
-    shipment_times = pd.concat(
-        [pickup_times, delivery_times],
-        axis=1,
-    ).reset_index()
-
-    shipment_times["delivery_time_hours"] = (
-        shipment_times["delivered_at"]
-        - shipment_times["pickup_at"]
-    ).dt.total_seconds() / 3600
-
-    shipment_times.loc[
-        shipment_times["delivery_time_hours"] < 0,
-        "delivery_time_hours",
-    ] = pd.NA
-
-    return shipment_times
-
-
-def calculate_carrier_performance(
-    carriers,
-    shipments,
-    delivery_events,
-):
-    """Build one business performance row per carrier."""
-
-    shipments = shipments.copy()
-
-    shipments["actual_delivery_at"] = pd.to_datetime(
-        shipments["actual_delivery_at"]
-    )
-
-    shipments["expected_delivery_at"] = pd.to_datetime(
-        shipments["expected_delivery_at"]
-    )
-
-    shipments["delivered"] = (
-        shipments["actual_delivery_at"].notna()
-    )
-
-    shipments["on_time"] = (
-        shipments["delivered"]
-        & (
-            shipments["actual_delivery_at"]
-            <= shipments["expected_delivery_at"]
+    if not GOLD_FILE.exists():
+        raise FileNotFoundError(
+            f"Gold dataset not found: {GOLD_FILE}"
         )
-    )
 
-    shipments["late"] = (
-        shipments["delivered"]
-        & (
-            shipments["actual_delivery_at"]
-            > shipments["expected_delivery_at"]
+    df = pd.read_parquet(GOLD_FILE)
+
+    required_columns = [
+        "carrier_id",
+        "carrier_name",
+        "total_shipments",
+        "delivered_shipments",
+        "on_time_deliveries",
+        "late_deliveries",
+        "avg_delivery_time_hours",
+        "on_time_delivery_rate",
+    ]
+
+    failed_checks = 0
+
+    # 1. Required columns
+    missing_columns = [
+        column
+        for column in required_columns
+        if column not in df.columns
+    ]
+
+    if missing_columns:
+        print(f"FAIL | Missing columns: {missing_columns}")
+        failed_checks += 1
+    else:
+        print("PASS | Required columns exist")
+
+    if missing_columns:
+        print("\nVALIDATION FAILED")
+        raise ValueError("Required columns are missing")
+
+    # 2. Carrier primary key
+    duplicate_ids = df["carrier_id"].duplicated().sum()
+    missing_ids = df["carrier_id"].isna().sum()
+
+    if duplicate_ids == 0 and missing_ids == 0:
+        print("PASS | Carrier IDs are unique and not NULL")
+    else:
+        print(
+            f"FAIL | Duplicate IDs: {duplicate_ids}, "
+            f"Missing IDs: {missing_ids}"
         )
-    )
+        failed_checks += 1
 
-    shipment_metrics = calculate_delivery_metrics(
-        delivery_events
-    )
-
-    shipments = shipments.merge(
-        shipment_metrics[
-            ["shipment_id", "delivery_time_hours"]
-        ],
-        on="shipment_id",
-        how="left",
-        validate="one_to_one",
-    )
-
-    carrier_metrics = (
-        shipments
-        .groupby("carrier_id")
-        .agg(
-            total_shipments=(
-                "shipment_id",
-                "nunique",
-            ),
-            delivered_shipments=(
-                "delivered",
-                "sum",
-            ),
-            on_time_deliveries=(
-                "on_time",
-                "sum",
-            ),
-            late_deliveries=(
-                "late",
-                "sum",
-            ),
-            avg_delivery_time_hours=(
-                "delivery_time_hours",
-                "mean",
-            ),
-        )
-        .reset_index()
-    )
-
-    result = carriers.merge(
-        carrier_metrics,
-        on="carrier_id",
-        how="left",
-        validate="one_to_one",
-    )
-
+    # 3. Required numeric counts
     count_columns = [
         "total_shipments",
         "delivered_shipments",
@@ -175,63 +80,95 @@ def calculate_carrier_performance(
         "late_deliveries",
     ]
 
-    result[count_columns] = (
-        result[count_columns]
-        .fillna(0)
-        .astype("int64")
+    counts_valid = (
+        df[count_columns].notna().all().all()
+        and (df[count_columns] >= 0).all().all()
     )
 
-    result["on_time_delivery_rate"] = (
-        result["on_time_deliveries"]
-        / result["delivered_shipments"]
+    if counts_valid:
+        print("PASS | Shipment counts are non-NULL and non-negative")
+    else:
+        print("FAIL | Invalid shipment counts")
+        failed_checks += 1
+
+    # 4. Delivery count consistency
+    delivery_counts_valid = (
+        df["on_time_deliveries"]
+        + df["late_deliveries"]
+        == df["delivered_shipments"]
+    ).all()
+
+    if delivery_counts_valid:
+        print("PASS | On-time + late = delivered shipments")
+    else:
+        print("FAIL | Delivery count inconsistency")
+        failed_checks += 1
+
+    # 5. Delivered shipments cannot exceed total shipments
+    shipment_counts_valid = (
+        df["delivered_shipments"]
+        <= df["total_shipments"]
+    ).all()
+
+    if shipment_counts_valid:
+        print("PASS | Delivered shipments do not exceed total shipments")
+    else:
+        print("FAIL | Delivered shipments exceed total shipments")
+        failed_checks += 1
+
+    # 6. On-time delivery rate
+    expected_rate = (
+        df["on_time_deliveries"]
+        / df["delivered_shipments"].replace(0, pd.NA)
         * 100
     )
 
-    result.loc[
-        result["delivered_shipments"] == 0,
-        "on_time_delivery_rate",
-    ] = pd.NA
-
-    return result
-
-
-def build_carrier_performance(data):
-    """Build the final Gold carrier performance dataset."""
-
-    result = calculate_carrier_performance(
-        carriers=data["carriers"],
-        shipments=data["shipments"],
-        delivery_events=data["delivery_events"],
+    rate_valid = (
+        df["on_time_delivery_rate"].isna()
+        & expected_rate.isna()
+    ) | (
+        (
+            df["on_time_delivery_rate"]
+            - expected_rate
+        ).abs() < 0.000001
     )
 
-    return result
+    if rate_valid.all():
+        print("PASS | On-time delivery rate is correctly calculated")
+    else:
+        print("FAIL | Incorrect on-time delivery rate")
+        failed_checks += 1
+
+    # 7. Delivery duration
+    duration = df["avg_delivery_time_hours"]
+
+    duration_valid = (
+        duration.isna()
+        | (
+            duration.notna()
+            & (duration >= 0)
+        )
+    ).all()
+
+    if duration_valid:
+        print("PASS | Average delivery time is NULL or non-negative")
+    else:
+        print("FAIL | Invalid average delivery time")
+        failed_checks += 1
+
+    # Final report
+    print("\n" + "=" * 70)
+    print(f"Carriers checked: {len(df)}")
+    print(f"Failed checks: {failed_checks}")
+
+    if failed_checks == 0:
+        print("RESULT: ALL CARRIER PERFORMANCE CHECKS PASSED")
+    else:
+        print("RESULT: CARRIER PERFORMANCE VALIDATION FAILED")
+        raise ValueError(
+            f"{failed_checks} validation checks failed"
+        )
 
 
 if __name__ == "__main__":
-    data = load_silver_data()
-
-    result = build_carrier_performance(data)
-
-    GOLD_DIR.mkdir(
-        parents=True,
-        exist_ok=True,
-    )
-
-    output_path = (
-        GOLD_DIR / "gold_carrier_performance.parquet"
-    )
-
-    result.to_parquet(
-        output_path,
-        index=False,
-    )
-
-    print("=" * 70)
-    print("GOLD CARRIER PERFORMANCE COMPLETED")
-    print("=" * 70)
-
-    print(f"Carriers: {len(result)}")
-    print(f"Output: {output_path}")
-
-    print("\nCARRIER PERFORMANCE:")
-    print(result.to_string(index=False))
+    validate_carrier_performance()
