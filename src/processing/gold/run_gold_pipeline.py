@@ -27,6 +27,11 @@ PIPELINE_STEPS = [
                 "-m",
                 "src.processing.gold.gold_carrier_performance",
             ],
+            [
+                sys.executable,
+                "-m",
+                "src.processing.gold.validate_gold_carrier_performance",
+            ],
         ],
     },
     {
